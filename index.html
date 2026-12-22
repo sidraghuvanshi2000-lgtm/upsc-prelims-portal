@@ -15408,17 +15408,28 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       return Array.isArray(rows) && rows.length ? rows[0] : null;
     }
 
+    function sanitizeJsonStringForPg(str) {
+      // Postgres jsonb strictly rejects \u0000 null bytes (common in PDF.js extracted text) and unpaired surrogates
+      return String(str || '').replace(/\\u0000/g, '').replace(/\u0000/g, '').replace(/\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\u[dD][c-fC-F][0-9a-fA-F]{2})/g, '');
+    }
+
     async function sbUpsert(cfg, docKey, payload, rev, updatedAt) {
       const endpoint = `${cfg.url}/rest/v1/upsc_sync_docs`;
+      const rawBody = JSON.stringify({ doc_key: docKey, payload, rev: Number(rev) || 0, updated_at: Number(updatedAt) || Date.now() });
+      const cleanBody = sanitizeJsonStringForPg(rawBody);
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: sbHeaders(cfg, {
           'Content-Type': 'application/json',
           Prefer: 'resolution=merge-duplicates,return=minimal'
         }),
-        body: JSON.stringify({ doc_key: docKey, payload, rev: Number(rev) || 0, updated_at: Number(updatedAt) || Date.now() })
+        body: cleanBody
       });
-      if (!res.ok) throw new Error(`Supabase POST ${res.status}`);
+      if (!res.ok) {
+        let detail = '';
+        try { detail = (await res.text()).slice(0, 160); } catch (e) {}
+        throw new Error(`Supabase POST ${res.status}${detail ? ': ' + detail : ''}`);
+      }
       return true;
     }
 
