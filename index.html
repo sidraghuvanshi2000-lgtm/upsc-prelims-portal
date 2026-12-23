@@ -13569,6 +13569,9 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       const ansCount = Object.keys(st.answers).length;
 
       rootEl.innerHTML = `
+        <div class="flex items-center justify-end mb-2.5">
+          <button type="button" id="sfg-exam-fullscreen" title="Toggle Full Screen" class="px-3 py-1 rounded-lg text-xs font-bold btn-secondary shadow-xs">${document.body.classList.contains('exam-fullscreen') ? '⤢ Exit Full' : '⛶ Full Screen'}</button>
+        </div>
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div class="lg:col-span-8 card-surface rounded-2xl p-5 space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#ccbba4] dark:border-[#47382b]">
@@ -13581,9 +13584,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
               <div class="flex flex-wrap items-center gap-1.5">
                 <span title="Time spent on this question" class="font-mono text-[11px] font-bold px-2 py-1 rounded-lg elevated-surface text-muted">⏱ Q: <span id="sfg-exam-qtime">${fmtClock(curQSec)}</span></span>
                 <span id="sfg-exam-clock" title="Total remaining exam time" class="font-mono text-sm font-extrabold px-2.5 py-1 rounded-lg bg-[#5c3a21] text-white">${fmtClock(st.remainingSec)}</span>
-                <button type="button" id="sfg-exam-bookmark" title="Bookmark this question to revisit later" class="px-2.5 py-1 rounded-lg text-xs font-bold ${isBm ? 'pill-warn border border-[#6b3f10]/40' : 'btn-secondary'}">${isBm ? '★ Bookmarked' : '☆ Bookmark'}</button>
-                <button type="button" id="sfg-exam-mark" class="px-2.5 py-1 rounded-lg text-xs font-bold ${isMarked ? 'pill-warn' : 'btn-secondary'}">${isMarked ? '⚑ Marked' : '⚐ Review'}</button>
-                <button type="button" id="sfg-exam-fullscreen" title="Toggle Full Screen" class="px-2.5 py-1 rounded-lg text-xs font-bold btn-secondary">${document.body.classList.contains('exam-fullscreen') ? '⤢ Exit Full' : '⛶ Full Screen'}</button>
+                <button type="button" id="sfg-exam-mark" class="px-2.5 py-1 rounded-lg text-xs font-bold ${isMarked ? 'bg-[#6d28d9] text-white' : 'btn-secondary'}">${isMarked ? '⚑ Marked' : '⚐ Review'}</button>
               </div>
             </div>
 
@@ -13624,11 +13625,14 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
                 </div>
                 ${sel ? `<button type="button" id="sfg-exam-clear" class="text-xs text-muted hover:underline">Clear choice</button>` : ''}
               </div>
-              <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                <span class="text-muted font-semibold mr-0.5">Confidence Level:</span>
-                ${CONFIDENCE_LEVELS.map(c => `
-                  <button type="button" data-sfg-conf="${c.key}" class="px-2.5 py-1 rounded-lg font-bold transition ${conf === c.key ? 'btn-primary' : 'btn-secondary'}">${escapeHtml(c.label)}</button>
-                `).join('')}
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-muted font-semibold mr-0.5">Confidence Level:</span>
+                  ${CONFIDENCE_LEVELS.map(c => `
+                    <button type="button" data-sfg-conf="${c.key}" class="px-2.5 py-1 rounded-lg font-bold transition ${conf === c.key ? 'btn-primary' : 'btn-secondary'}">${escapeHtml(c.label)}</button>
+                  `).join('')}
+                </div>
+                <button type="button" id="sfg-exam-bookmark" title="Bookmark this question to revisit later" class="px-3 py-1 rounded-lg text-xs font-bold ml-auto ${isBm ? 'pill-warn border border-[#6b3f10]/40' : 'btn-secondary'}">${isBm ? '★ Bookmarked' : '☆ Bookmark'}</button>
               </div>
             </div>
 
@@ -13650,13 +13654,15 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
                 const isAns = !!st.answers[item.id];
                 const isMk = !!st.marked[item.id];
                 let cls = 'elevated-surface text-muted';
-                if (isMk) cls = 'pill-warn';
+                if (isMk) cls = 'bg-[#6d28d9] text-white';
                 else if (isAns) cls = 'bg-[#1c4d2e] text-white';
                 return `<button type="button" data-sfg-jump="${i}" class="h-8 rounded-lg font-mono text-xs font-bold ${cls} ${isCur ? 'ring-2 ring-[#5c3a21]' : ''}">${i + 1}</button>`;
               }).join('')}
             </div>
-            <div class="text-[11px] text-muted flex flex-wrap gap-2">
-              <span>■ Green: Answered</span><span>■ Amber: Marked</span><span>■ Grey: Skipped</span>
+            <div class="text-[11px] text-muted flex flex-wrap gap-3">
+              <span class="inline-flex items-center gap-1"><span class="inline-block w-2.5 h-2.5 rounded-xs bg-[#1c4d2e]"></span>Answered</span>
+              <span class="inline-flex items-center gap-1"><span class="inline-block w-2.5 h-2.5 rounded-xs bg-[#6d28d9]"></span>Marked</span>
+              <span class="inline-flex items-center gap-1"><span class="inline-block w-2.5 h-2.5 rounded-xs bg-[#ccbba4] dark:bg-[#47382b]"></span>Skipped</span>
             </div>
             <div class="text-[11px] font-mono text-muted">Scheme: +${mk.pos} / -${Number(mk.neg).toFixed(2)}</div>
             <div class="flex gap-2 pt-2">
