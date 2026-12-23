@@ -14574,6 +14574,43 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       }, 40);
     }
 
+    function extractTableLinesForRanklist(items) {
+      // Single-row horizontal extractor: groups table cells strictly by Y coordinate
+      // and NEVER splits a wide ranklist table into 2 columns.
+      const cleanItems = [];
+      for (const it of (items || [])) {
+        const str = String(it.str || '').replace(/\u00A0/g, ' ').trim();
+        if (!str) continue;
+        const tf = it.transform || [10, 0, 0, 10, 0, 0];
+        const b = tf[1], c = tf[2];
+        // Skip rotated/diagonal watermarks
+        if (Math.abs(b) > 0.15 || Math.abs(c) > 0.15) continue;
+        const x = tf[4];
+        const y = tf[5];
+        const w = Math.abs(it.width || 0);
+        cleanItems.push({ x, y, w, str });
+      }
+      if (!cleanItems.length) return [];
+      cleanItems.sort((a, b) => b.y - a.y || a.x - b.x);
+      const rows = [];
+      for (const it of cleanItems) {
+        let placed = false;
+        for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
+          if (Math.abs(rows[i].y - it.y) <= 3.5) {
+            rows[i].items.push(it);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) rows.push({ y: it.y, items: [it] });
+      }
+      rows.sort((a, b) => b.y - a.y);
+      return rows.map(r => {
+        r.items.sort((a, b) => a.x - b.x);
+        return r.items.map(i => i.str).join(' ').replace(/\s+/g, ' ').trim();
+      }).filter(Boolean);
+    }
+
     async function handleRanklistPdfFile(file) {
       if (!file) return;
       const sfg = SFG.state();
@@ -14590,10 +14627,12 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
         const allLines = [];
         for (let pNum = 1; pNum <= pdf.numPages; pNum++) {
           const pg = await pdf.getPage(pNum);
-          const vp = pg.getViewport({ scale: 1 });
           const tc = await pg.getTextContent();
-          const { lines } = reconstructPageLines(tc.items, vp.width, vp.height);
-          for (const text of lines) allLines.push(text);
+          const rowLines = extractTableLinesForRanklist(tc.items);
+          for (const text of rowLines) allLines.push(text);
+          if (pNum % 15 === 0) {
+            await new Promise(r => setTimeout(r, 0));
+          }
         }
 
         const parsed = parseRanklistLines(allLines, sfg.settings.me);
@@ -14603,8 +14642,9 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
         }
 
         const mFileNo = (file.name || '').match(/Test[\s\-_#]*(\d{1,2})\b/i);
+        const mFileMode = (file.name || '').match(/\b(Offline|Online|Consolidated)\b/i);
         const testNo = parsed.header.testNo || (mFileNo ? Number(mFileNo[1]) : Number(document.getElementById('sfg-rl-testno')?.value || 1));
-        const mode = parsed.header.mode || 'Offline';
+        const mode = (parsed.header.found && parsed.header.mode) ? parsed.header.mode : (mFileMode ? (mFileMode[1].charAt(0).toUpperCase() + mFileMode[1].slice(1).toLowerCase()) : 'Offline');
         const date = parsed.header.date || (SFG.testByNo(testNo)?.date || SFG.todayISO());
 
         const existing = sfg.results[testNo] || {};
