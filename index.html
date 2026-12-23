@@ -198,6 +198,35 @@
     body.zen-mode #session-palette-col { display: none; }
     body.zen-mode #session-question-col { grid-column: span 12 / span 12; }
 
+    /* Distraction-Free Full-Screen Exam Mode */
+    body.exam-fullscreen header,
+    body.exam-fullscreen #sfg-global-bars,
+    body.exam-fullscreen #sfg-backup-banner,
+    body.exam-fullscreen #sfg-command-topbar,
+    body.exam-fullscreen #sfg-subnav-bar {
+      display: none !important;
+    }
+    body.exam-fullscreen main {
+      max-width: 1440px !important;
+      width: 100% !important;
+      padding: 0.75rem 1.25rem 1.5rem !important;
+    }
+    body.exam-fullscreen .exam-q-stem {
+      font-size: 1.125rem !important;
+      line-height: 1.72 !important;
+    }
+    body.exam-fullscreen .exam-opt-btn {
+      font-size: 0.98rem !important;
+      padding: 0.9rem 1rem !important;
+    }
+    body.exam-fullscreen #session-question-text {
+      font-size: 1.125rem !important;
+      line-height: 1.72 !important;
+    }
+    body.exam-fullscreen #session-options-container button {
+      font-size: 0.98rem !important;
+    }
+
     /* SFG:CORE:CSS */
     .sfg-subnav-btn {
       padding: 0.42rem 0.85rem;
@@ -498,7 +527,7 @@
       </div>
 
       <!-- SFG Top Bar & Sub-Navigation -->
-      <div class="card-surface rounded-2xl p-4 sm:p-5 space-y-3.5">
+      <div id="sfg-command-topbar" class="card-surface rounded-2xl p-4 sm:p-5 space-y-3.5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div class="flex flex-wrap items-center gap-2">
@@ -8021,6 +8050,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     }
 
     switchTab('session');
+    if (mode === 'test' && typeof enterExamFullscreen === 'function') enterExamFullscreen();
     renderActiveQuestion();
   }
 
@@ -8051,9 +8081,39 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     if (el) el.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
+  function enterExamFullscreen() {
+    document.body.classList.add('exam-fullscreen');
+    try {
+      const el = document.documentElement;
+      if (!document.fullscreenElement && el && typeof el.requestFullscreen === 'function') {
+        const p = el.requestFullscreen();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch (e) {}
+  }
+
+  function exitExamFullscreen() {
+    document.body.classList.remove('exam-fullscreen');
+    try {
+      if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+        const p = document.exitFullscreen();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch (e) {}
+  }
+
+  function toggleExamFullscreen() {
+    if (document.body.classList.contains('exam-fullscreen')) {
+      exitExamFullscreen();
+    } else {
+      enterExamFullscreen();
+    }
+  }
+
   function exitSession() {
     if (SESSION.timerInterval) clearInterval(SESSION.timerInterval);
     if (SESSION.zenMode) toggleZenMode(false);
+    exitExamFullscreen();
     SESSION.active = false;
     document.getElementById('session-active-container').classList.add('hidden');
     document.getElementById('session-empty-state').classList.remove('hidden');
@@ -8458,6 +8518,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     flushActiveQuestionTime();
     if (SESSION.timerInterval) clearInterval(SESSION.timerInterval);
     SESSION.submitted = true;
+    exitExamFullscreen();
     document.getElementById('btn-submit-test')?.classList.add('hidden');
 
     const completedAt = Date.now();
@@ -13000,6 +13061,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       if (bar) bar.classList.add('hidden');
       mode = 'exam';
       SFG.selectModule('attempt-omr');
+      enterExamFullscreen();
       startExamTimer();
       renderPanel();
       showToast(`Resumed Test #${activeTestNo} (${Math.ceil(remSec / 60)} min left).`, 'info');
@@ -13095,6 +13157,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       if (bar) bar.classList.add('hidden');
       mode = 'exam';
       SFG.selectModule('attempt-omr');
+      enterExamFullscreen();
       persistActiveSession('session_start');
       startExamTimer();
       renderPanel();
@@ -13414,6 +13477,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       if (!examState) return;
       flushQTime();
       clearExamTimer();
+      exitExamFullscreen();
       const st = examState;
       examState = null;
       clearSavedSession(false);
@@ -13519,10 +13583,11 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
                 <span id="sfg-exam-clock" title="Total remaining exam time" class="font-mono text-sm font-extrabold px-2.5 py-1 rounded-lg bg-[#5c3a21] text-white">${fmtClock(st.remainingSec)}</span>
                 <button type="button" id="sfg-exam-bookmark" title="Bookmark this question to revisit later" class="px-2.5 py-1 rounded-lg text-xs font-bold ${isBm ? 'pill-warn border border-[#6b3f10]/40' : 'btn-secondary'}">${isBm ? '★ Bookmarked' : '☆ Bookmark'}</button>
                 <button type="button" id="sfg-exam-mark" class="px-2.5 py-1 rounded-lg text-xs font-bold ${isMarked ? 'pill-warn' : 'btn-secondary'}">${isMarked ? '⚑ Marked' : '⚐ Review'}</button>
+                <button type="button" id="sfg-exam-fullscreen" title="Toggle Full Screen" class="px-2.5 py-1 rounded-lg text-xs font-bold btn-secondary">${document.body.classList.contains('exam-fullscreen') ? '⤢ Exit Full' : '⛶ Full Screen'}</button>
               </div>
             </div>
 
-            <div class="text-sm sm:text-[15px] font-semibold leading-relaxed whitespace-pre-line">${escapeHtml(q.stem)}</div>
+            <div class="exam-q-stem text-sm sm:text-[15px] font-semibold leading-relaxed whitespace-pre-line">${escapeHtml(q.stem)}</div>
 
             <div class="flex items-center justify-between text-[11px] text-muted">
               <span>Click an option to select, or click <strong>✕</strong> to cross out / eliminate it.</span>
@@ -13535,7 +13600,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
                 const isElim = !!elimObj[k];
                 return `
                   <div class="group flex items-stretch gap-1.5">
-                    <button type="button" data-sfg-opt="${k}" class="flex-1 text-left p-3 rounded-xl border transition text-xs sm:text-sm flex items-start gap-2.5 ${active ? 'border-[#5c3a21] bg-[#5c3a21]/12 font-bold' : 'elevated-surface border-transparent hover:border-[#ccbba4]'} ${isElim ? 'opt-eliminated opacity-55 line-through' : ''}">
+                    <button type="button" data-sfg-opt="${k}" class="exam-opt-btn flex-1 text-left p-3 rounded-xl border transition text-xs sm:text-sm flex items-start gap-2.5 ${active ? 'border-[#5c3a21] bg-[#5c3a21]/12 font-bold' : 'elevated-surface border-transparent hover:border-[#ccbba4]'} ${isElim ? 'opt-eliminated opacity-55 line-through' : ''}">
                       <span class="w-6 h-6 rounded-lg flex items-center justify-center font-mono text-xs font-extrabold shrink-0 ${active ? 'bg-[#5c3a21] text-white' : 'card-surface'}">${k.toUpperCase()}</span>
                       <span class="leading-snug">${escapeHtml(q.options?.[k] || '')}</span>
                     </button>
@@ -13670,9 +13735,11 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       rootEl.querySelector('#sfg-exam-submit').onclick = () => {
         openConfirmModal('Submit SFG Test?', `Submit Test #${st.testNo} with ${Object.keys(st.answers).length}/${st.questions.length} answered?`, () => finishExam(false));
       };
+      const fsBtn = rootEl.querySelector('#sfg-exam-fullscreen');
+      if (fsBtn) fsBtn.onclick = () => { toggleExamFullscreen(); renderExam(); };
       rootEl.querySelector('#sfg-exam-abort').onclick = () => {
         openConfirmModal('Exit Test Without Submitting?', 'Your unsaved answers in this active attempt will be discarded.', () => {
-          clearExamTimer(); examState = null; clearSavedSession(true); mode = 'hub'; renderPanel();
+          clearExamTimer(); exitExamFullscreen(); examState = null; clearSavedSession(true); mode = 'hub'; renderPanel();
         });
       };
     }
@@ -15765,8 +15832,11 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       if (!isConfigured() || busy) return false;
       const cfg = loadConfig();
       busy = true;
-      status.state = 'syncing';
-      updateUi();
+      // Only show amber "Saving..." indicator for explicit manual syncs — keep background polls calm (no blinking).
+      if (!silent) {
+        status.state = 'syncing';
+        updateUi();
+      }
       try {
         captureCurrentProfile(false);
         const rPrefix = `room_${cfg.roomId}`;
