@@ -15449,30 +15449,69 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     return Array.from(keys.values()).sort((a, b) => ((b.sfgTestNo || 0) - (a.sfgTestNo || 0)));
   }
 
+  function fmtH2HDur(sec) {
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return '—';
+    const s = Math.max(0, Math.round(Number(sec)));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m < 60) return r ? `${m}m ${r}s` : `${m}m`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return rm ? `${h}h ${rm}m ${r}s` : `${h}h ${r}s`;
+  }
+
   function buildH2HStats(r) {
     if (!r || !r.summary) return null;
     const s = r.summary;
     const items = r.items || [];
-    const times = items.map(it => it.activeTimeSec).filter(v => typeof v === 'number' && v > 0);
-    const avgTime = times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null;
+    const total = Number(s.total || items.length || 0);
+    const correct = Number(s.correct || 0);
+    const wrong = Number(s.wrong || 0);
+    const skipped = Number(s.skipped !== undefined ? s.skipped : Math.max(0, total - correct - wrong));
+    const attempted = Number(s.attempted !== undefined ? s.attempted : (correct + wrong));
+
+    const timedItems = items
+      .map((it, i) => ({ qNo: it.order || (i + 1), sec: Number(it.activeTimeSec) }))
+      .filter(x => !Number.isNaN(x.sec) && x.sec > 0);
+    const sumTime = timedItems.reduce((a, b) => a + b.sec, 0);
+    const totalTimeSec = sumTime > 0
+      ? sumTime
+      : (typeof s.totalTimeSec === 'number' && s.totalTimeSec > 0 ? Math.round(s.totalTimeSec) : (typeof s.durationSec === 'number' && s.durationSec > 0 ? Math.round(s.durationSec) : null));
+    const avgTime = timedItems.length ? Math.round(sumTime / timedItems.length) : null;
+    let maxTimeItem = null;
+    let minTimeItem = null;
+    timedItems.forEach(x => {
+      if (!maxTimeItem || x.sec > maxTimeItem.sec) maxTimeItem = x;
+      if (!minTimeItem || x.sec < minTimeItem.sec) minTimeItem = x;
+    });
+
+    const wrongQNos = [];
     const subjMap = {};
-    items.forEach(it => {
+    items.forEach((it, i) => {
+      const qNo = it.order || (i + 1);
       const sn = it.subjectName || it.subtopicName || 'General';
       if (!subjMap[sn]) subjMap[sn] = { name: sn, cor: 0, att: 0, wrg: 0, net: 0 };
       if (it.status === 'correct') { subjMap[sn].cor++; subjMap[sn].att++; }
-      else if (it.status === 'wrong') { subjMap[sn].wrg++; subjMap[sn].att++; }
+      else if (it.status === 'wrong') { subjMap[sn].wrg++; subjMap[sn].att++; wrongQNos.push(qNo); }
       subjMap[sn].net += (it.marksDelta || 0);
     });
     return {
       netScore: Number(s.netScore || 0),
       maxScore: Number(s.maxScore || 0),
-      accuracy: s.attempted > 0 ? Math.round((s.accuracy || 0) * 100) : null,
-      attemptRate: Math.round((s.attemptRate || 0) * 100),
+      accuracy: attempted > 0 ? Math.round((s.accuracy || (correct / attempted)) * 100) : null,
+      attemptRate: total > 0 ? Math.round((attempted / total) * 100) : Math.round((s.attemptRate || 0) * 100),
       negLost: Number(s.negativeMarksLost || 0),
+      totalTimeSec,
       avgTime,
-      correct: s.correct || 0,
-      wrong: s.wrong || 0,
-      skipped: s.skipped || 0,
+      maxTimeItem,
+      minTimeItem,
+      total,
+      attempted,
+      correct,
+      wrong,
+      skipped,
+      wrongQNos,
       subjMap
     };
   }
@@ -15508,12 +15547,22 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       return true;
     });
 
+    const fmtWrongChips = (list) => list.length
+      ? `<div class="flex flex-wrap gap-1">${list.map(n => `<span class="px-1.5 py-0.5 rounded-md font-mono font-bold text-[10px] pill-err">Q.${n}</span>`).join('')}</div>`
+      : `<span class="text-xs text-muted">None 🎉</span>`;
+
     const metricRows = [
       { label: 'Net Score', s: `${sidSt.netScore.toFixed(2)} / ${sidSt.maxScore.toFixed(0)}`, v: `${vinSt.netScore.toFixed(2)} / ${vinSt.maxScore.toFixed(0)}` },
       { label: 'Accuracy', s: sidSt.accuracy !== null ? `${sidSt.accuracy}%` : '—', v: vinSt.accuracy !== null ? `${vinSt.accuracy}%` : '—' },
-      { label: 'Attempt Rate', s: `${sidSt.attemptRate}%`, v: `${vinSt.attemptRate}%` },
+      { label: 'Attempted Questions', s: `${sidSt.attempted} / ${sidSt.total} (${sidSt.attemptRate}%)`, v: `${vinSt.attempted} / ${vinSt.total} (${vinSt.attemptRate}%)` },
+      { label: 'Right (Correct / Attempted)', s: `${sidSt.correct} / ${sidSt.attempted}`, v: `${vinSt.correct} / ${vinSt.attempted}` },
+      { label: 'Wrong (Incorrect / Attempted)', s: `${sidSt.wrong} / ${sidSt.attempted}`, v: `${vinSt.wrong} / ${vinSt.attempted}` },
+      { label: 'Skipped Questions', s: `${sidSt.skipped}`, v: `${vinSt.skipped}` },
       { label: 'Negative Marks Lost', s: `-${sidSt.negLost.toFixed(2)}`, v: `-${vinSt.negLost.toFixed(2)}` },
-      { label: 'Avg Time / Question', s: sidSt.avgTime !== null ? `${sidSt.avgTime}s` : '—', v: vinSt.avgTime !== null ? `${vinSt.avgTime}s` : '—' }
+      { label: 'Total Time Taken', s: fmtH2HDur(sidSt.totalTimeSec), v: fmtH2HDur(vinSt.totalTimeSec) },
+      { label: 'Avg Time / Question', s: fmtH2HDur(sidSt.avgTime), v: fmtH2HDur(vinSt.avgTime) },
+      { label: 'Longest Time on a Question', s: sidSt.maxTimeItem ? `${fmtH2HDur(sidSt.maxTimeItem.sec)} (Q.${sidSt.maxTimeItem.qNo})` : '—', v: vinSt.maxTimeItem ? `${fmtH2HDur(vinSt.maxTimeItem.sec)} (Q.${vinSt.maxTimeItem.qNo})` : '—' },
+      { label: 'Smallest Time on a Question', s: sidSt.minTimeItem ? `${fmtH2HDur(sidSt.minTimeItem.sec)} (Q.${sidSt.minTimeItem.qNo})` : '—', v: vinSt.minTimeItem ? `${fmtH2HDur(vinSt.minTimeItem.sec)} (Q.${vinSt.minTimeItem.qNo})` : '—' }
     ];
 
     const allTopics = Array.from(new Set([...Object.keys(sidSt.subjMap), ...Object.keys(vinSt.subjMap)]));
@@ -15551,6 +15600,17 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
               `).join('')}
             </tbody>
           </table>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div class="elevated-surface rounded-xl p-3 space-y-1.5">
+            <div class="font-bold text-[#5c3a21] dark:text-[#e6c39c]">Siddharth's Wrong Questions (${sidSt.wrongQNos.length})</div>
+            ${fmtWrongChips(sidSt.wrongQNos)}
+          </div>
+          <div class="elevated-surface rounded-xl p-3 space-y-1.5">
+            <div class="font-bold text-[#1c4d2e] dark:text-[#86efac]">Vinayak's Wrong Questions (${vinSt.wrongQNos.length})</div>
+            ${fmtWrongChips(vinSt.wrongQNos)}
+          </div>
         </div>
 
         ${allTopics.length > 0 ? `
