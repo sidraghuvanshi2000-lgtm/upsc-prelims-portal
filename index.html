@@ -13435,6 +13435,31 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
         late: prevPlan.late || (testObj ? SFG.todayISO() > testObj.date : false)
       };
 
+      // Auto-project offline rank from shared cohort stats (if ranklist was already uploaded)
+      const sharedStats = typeof getSharedCohortStats === 'function' ? getSharedCohortStats(testNo) : null;
+      const projOnSubmit = (sharedStats && typeof projectRankFromStats === 'function')
+        ? projectRankFromStats(Number(netScore.toFixed(2)), sharedStats)
+        : null;
+      if (projOnSubmit) {
+        const prevRes = sfg.results[testNo] || {};
+        sfg.results[testNo] = {
+          ...prevRes,
+          mode: prevRes.mode || 'Offline',
+          date: prevRes.date || SFG.todayISO(),
+          score: Number(netScore.toFixed(2)),
+          correct,
+          incorrect: wrong,
+          unattempted: skipped,
+          rank: prevRes.foundMe && prevRes.rank ? prevRes.rank : projOnSubmit.rank,
+          projectedRank: projOnSubmit.rank,
+          isProjected: !(prevRes.foundMe && prevRes.rank),
+          percentile: projOnSubmit.percentile,
+          cohort: sharedStats.cohort,
+          stats: sharedStats,
+          source: prevRes.source || 'auto_projected'
+        };
+      }
+
       const summary = {
         reportId,
         userId: activeUid,
@@ -14409,6 +14434,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
 
       const scores = [];
       const commentsCount = {};
+      const rankByScore = new Map();
       let myRow = null;
 
       const tailRe = /^(\d+)\s+(.+?)\s+(\*+[A-Za-z0-9]{2,8})\s+(\d+)\s+(\d+)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(\d+)\s*(.*)$/;
@@ -14430,6 +14456,11 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
         scores.push(netScore);
         commentsCount[comment] = (commentsCount[comment] || 0) + 1;
 
+        const scoreKey = Number(netScore.toFixed(2));
+        if (!rankByScore.has(scoreKey) || rank < rankByScore.get(scoreKey).rank) {
+          rankByScore.set(scoreKey, { rank, comment });
+        }
+
         if (!myRow && (targetName || targetRoll)) {
           const nameMatch = targetName && candName.toLowerCase().includes(targetName);
           const rollMatch = targetRoll && candRoll.endsWith(targetRoll);
@@ -14450,6 +14481,12 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       if (!n) {
         return { header, myRow: null, stats: null };
       }
+
+      // Compact exact score -> rank lookup curve (sorted descending by score)
+      // Typical 50-Q SFG test has ~200-250 unique scores -> ~6 KB instead of 4,938 rows.
+      const rankCurve = Array.from(rankByScore.entries())
+        .sort((a, b) => b[0] - a[0])
+        .map(([sc, info]) => [sc, info.rank, info.comment]);
 
       const sorted = [...scores].sort((a, b) => a - b);
       const sum = sorted.reduce((a, b) => a + b, 0);
@@ -14490,10 +14527,253 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
           pct,
           hist,
           ge,
-          comments: commentsCount
+          comments: commentsCount,
+          rankCurve,
+          updatedAt: Date.now()
         }
       };
     }
+
+    /* ---- Projected Offline Rank Engine (works for BOTH Siddharth & Vinayak even if absent from PDF) ---- */
+    function projectRankFromStats(score, stats) {
+      if (typeof score !== 'number' || Number.isNaN(score) || !stats || !stats.cohort) return null;
+      const cohort = Number(stats.cohort);
+      if (cohort <= 0) return null;
+
+      // 1. Exact score->rank lookup curve (available for newly uploaded PDFs)
+      if (Array.isArray(stats.rankCurve) && stats.rankCurve.length > 0) {
+        const sc = Number(score.toFixed(2));
+        const curve = stats.rankCurve; // sorted descending by score
+        // Exact match check (within 0.02 rounding tolerance for -0.6667 vs -0.67)
+        let exactEntry = null;
+        for (let i = 0; i < curve.length; i++) {
+          if (Math.abs(Number(curve[i][0]) - sc) <= 0.03) {
+            exactEntry = curve[i];
+            break;
+          }
+        }
+        if (exactEntry) {
+          const rk = Math.max(1, Math.min(cohort, Number(exactEntry[1])));
+          return {
+            rank: rk,
+            cohort,
+            percentile: Number(((1 - (rk - 1) / cohort) * 100).toFixed(1)),
+            comment: exactEntry[2] || '',
+            exact: true,
+            method: 'rank_curve'
+          };
+        }
+        // Score is strictly above topper
+        if (sc > Number(curve[0][0])) {
+          return { rank: 1, cohort, percentile: 100, comment: curve[0][2] || 'Top Performance', exact: false, method: 'rank_curve' };
+        }
+        // First candidate strictly below user's score gives projected rank
+        for (let i = 0; i < curve.length; i++) {
+          if (Number(curve[i][0]) < sc) {
+            const rk = Math.max(1, Math.min(cohort, Number(curve[i][1])));
+            return {
+              rank: rk,
+              cohort,
+              percentile: Number(((1 - (rk - 1) / cohort) * 100).toFixed(1)),
+              comment: curve[i][2] || '',
+              exact: false,
+              method: 'rank_curve'
+            };
+          }
+        }
+        return { rank: cohort, cohort, percentile: Number(((1 / cohort) * 100).toFixed(1)), comment: curve[curve.length - 1][2] || '', exact: false, method: 'rank_curve' };
+      }
+
+      // 2. Fallback from 5-mark cohort histogram (works immediately for already-uploaded PDFs!)
+      if (Array.isArray(stats.hist) && stats.hist.length > 0) {
+        let above = 0;
+        for (let i = 0; i < stats.hist.length; i++) {
+          const b = stats.hist[i];
+          const lo = Number(b.lo);
+          const hi = Number(b.hi);
+          const cnt = Number(b.count) || 0;
+          if (lo >= score) {
+            above += cnt;
+          } else if (score >= lo && score < hi) {
+            const frac = (hi - score) / Math.max(0.001, hi - lo);
+            above += cnt * frac;
+          }
+        }
+        const rk = Math.max(1, Math.min(cohort, Math.round(above) + 1));
+        return {
+          rank: rk,
+          cohort,
+          percentile: Number(((1 - (rk - 1) / cohort) * 100).toFixed(1)),
+          comment: '',
+          exact: false,
+          method: 'histogram'
+        };
+      }
+      return null;
+    }
+
+    function getSharedCohortStats(testNo) {
+      const k = String(testNo);
+      const candidates = [];
+      const modStats = APP_STATE.sfg && APP_STATE.sfg.modules && APP_STATE.sfg.modules.cohortStats && APP_STATE.sfg.modules.cohortStats[k];
+      if (modStats && modStats.cohort) candidates.push(modStats);
+      if (APP_STATE.profiles) {
+        ['siddharth', 'vinayak'].forEach(uid => {
+          const res = APP_STATE.profiles[uid] && APP_STATE.profiles[uid].sfgResults && APP_STATE.profiles[uid].sfgResults[k];
+          if (res && res.stats && res.stats.cohort) candidates.push(res.stats);
+        });
+      }
+      if (!candidates.length) return null;
+      // Prefer whichever stats object has the exact rankCurve, then newest updatedAt
+      candidates.sort((a, b) => {
+        const aC = Array.isArray(a.rankCurve) && a.rankCurve.length ? 1 : 0;
+        const bC = Array.isArray(b.rankCurve) && b.rankCurve.length ? 1 : 0;
+        if (bC !== aC) return bC - aC;
+        return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+      });
+      return candidates[0];
+    }
+
+    function getUserReportForSfgTest(userId, testNo) {
+      ensureProfilesInitialized();
+      const prof = APP_STATE.profiles[userId];
+      if (!prof || !Array.isArray(prof.testReports)) return null;
+      const matches = prof.testReports
+        .filter(r => r && Number(r.sfgTestNo) === Number(testNo) && r.summary)
+        .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+      return matches[0] || null;
+    }
+
+    function getUserProjectedEntry(userId, testNo) {
+      ensureProfilesInitialized();
+      const prof = APP_STATE.profiles[userId];
+      const k = String(testNo);
+      const res = (prof && prof.sfgResults && prof.sfgResults[k]) || null;
+      const rep = getUserReportForSfgTest(userId, testNo);
+      const stats = getSharedCohortStats(testNo);
+
+      let score = null;
+      let correct = 0;
+      let incorrect = 0;
+      let unattempted = 0;
+      let hasUserScore = false;
+      let scoreSource = '';
+
+      if (rep && rep.summary && typeof rep.summary.netScore === 'number') {
+        score = Number(rep.summary.netScore);
+        correct = Number(rep.summary.correct || 0);
+        incorrect = Number(rep.summary.wrong || 0);
+        unattempted = Number(rep.summary.skipped || Math.max(0, (rep.summary.total || 50) - correct - incorrect));
+        hasUserScore = true;
+        scoreSource = 'report';
+      } else if (res && (res.foundMe || res.source === 'manual' || (typeof res.score === 'number' && res.score !== 0))) {
+        score = Number(res.score);
+        correct = Number(res.correct || 0);
+        incorrect = Number(res.incorrect || 0);
+        unattempted = Number(res.unattempted || Math.max(0, 50 - correct - incorrect));
+        hasUserScore = true;
+        scoreSource = res.foundMe ? 'pdf_exact' : (res.source || 'manual');
+      }
+
+      const actualRank = (res && res.foundMe && res.rank) ? Number(res.rank) : (res && res.source === 'manual' && res.rank ? Number(res.rank) : null);
+      const projected = (hasUserScore && stats) ? projectRankFromStats(score, stats) : null;
+      const finalRank = actualRank || (projected ? projected.rank : null);
+      const cohort = (stats && stats.cohort) ? Number(stats.cohort) : (res && res.cohort ? Number(res.cohort) : null);
+      const percentile = actualRank && cohort
+        ? Number(((1 - (actualRank - 1) / cohort) * 100).toFixed(1))
+        : (projected ? projected.percentile : null);
+
+      if (!hasUserScore && !stats && !res) return null;
+
+      return {
+        testNo: Number(testNo),
+        mode: (res && res.mode) || 'Offline',
+        date: (res && res.date) || (SFG.testByNo(testNo)?.date || ''),
+        score: hasUserScore ? score : null,
+        hasUserScore,
+        scoreSource,
+        correct,
+        incorrect,
+        unattempted,
+        rank: finalRank,
+        actualRank,
+        isProjected: !actualRank && !!projected,
+        projectionMethod: projected ? projected.method : null,
+        projectionComment: projected ? projected.comment : '',
+        cohort,
+        percentile,
+        stats,
+        foundMe: !!(res && res.foundMe),
+        hasResultRow: !!res
+      };
+    }
+
+    function listAllSfgTestNosWithData() {
+      const nos = new Set();
+      if (APP_STATE.sfg && APP_STATE.sfg.modules && APP_STATE.sfg.modules.cohortStats) {
+        Object.keys(APP_STATE.sfg.modules.cohortStats).forEach(k => nos.add(Number(k)));
+      }
+      if (APP_STATE.profiles) {
+        ['siddharth', 'vinayak'].forEach(uid => {
+          const prof = APP_STATE.profiles[uid];
+          if (!prof) return;
+          Object.keys(prof.sfgResults || {}).forEach(k => nos.add(Number(k)));
+          (prof.testReports || []).forEach(r => { if (r && r.sfgTestNo) nos.add(Number(r.sfgTestNo)); });
+        });
+      }
+      return Array.from(nos).filter(n => !Number.isNaN(n) && n > 0).sort((a, b) => a - b);
+    }
+
+    function saveCohortStatsAndProjectAll(testNo, stats, mode, date) {
+      if (!APP_STATE.sfg) APP_STATE.sfg = {};
+      if (!APP_STATE.sfg.modules) APP_STATE.sfg.modules = {};
+      if (!APP_STATE.sfg.modules.cohortStats) APP_STATE.sfg.modules.cohortStats = {};
+      APP_STATE.sfg.modules.cohortStats[String(testNo)] = stats;
+
+      // Update BOTH profiles' sfgResults for this test with their projected offline rank
+      ensureProfilesInitialized();
+      const summaryParts = [];
+      ['siddharth', 'vinayak'].forEach(uid => {
+        const prof = APP_STATE.profiles[uid];
+        if (!prof) return;
+        if (!prof.sfgResults) prof.sfgResults = {};
+        const entry = getUserProjectedEntry(uid, testNo);
+        const prev = prof.sfgResults[String(testNo)] || {};
+        const keepFoundMe = !!prev.foundMe;
+        const proj = (entry && entry.hasUserScore) ? projectRankFromStats(entry.score, stats) : null;
+        prof.sfgResults[String(testNo)] = {
+          ...prev,
+          mode: mode || prev.mode || 'Offline',
+          date: date || prev.date || (SFG.testByNo(testNo)?.date || SFG.todayISO()),
+          score: entry && entry.hasUserScore ? entry.score : (typeof prev.score === 'number' ? prev.score : 0),
+          correct: entry && entry.hasUserScore ? entry.correct : (prev.correct || 0),
+          incorrect: entry && entry.hasUserScore ? entry.incorrect : (prev.incorrect || 0),
+          unattempted: entry && entry.hasUserScore ? entry.unattempted : (prev.unattempted || 0),
+          rank: keepFoundMe && prev.rank ? prev.rank : (proj ? proj.rank : (prev.rank || null)),
+          projectedRank: proj ? proj.rank : null,
+          isProjected: !keepFoundMe && !!proj,
+          percentile: proj ? proj.percentile : null,
+          cohort: stats.cohort,
+          stats,
+          source: prev.source === 'manual' ? 'manual' : 'pdf',
+          foundMe: keepFoundMe
+        };
+        if (proj) {
+          summaryParts.push(`${uid === 'siddharth' ? 'Sid' : 'Vin'} #${proj.rank}`);
+        }
+      });
+      // Mirror active profile back into APP_STATE.sfg.results
+      const activeProf = APP_STATE.profiles[getActiveUserId()];
+      if (activeProf && activeProf.sfgResults && activeProf.sfgResults[String(testNo)]) {
+        SFG.state().results[testNo] = deepClonePlain(activeProf.sfgResults[String(testNo)]);
+      }
+      return summaryParts;
+    }
+
+    window.projectRankFromStats = projectRankFromStats;
+    window.getSharedCohortStats = getSharedCohortStats;
+    window.getUserProjectedEntry = getUserProjectedEntry;
+    window.listAllSfgTestNosWithData = listAllSfgTestNosWithData;
 
     function renderLineChartSvg(rawEntries) {
       const entries = (rawEntries || []).filter(e => typeof e.score === 'number');
@@ -14721,25 +15001,29 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
         const date = parsed.header.date || (SFG.testByNo(testNo)?.date || SFG.todayISO());
 
         const existing = sfg.results[testNo] || {};
-        const myScore = parsed.myRow ? parsed.myRow.score : (typeof existing.score === 'number' ? existing.score : null);
-        const myRank = parsed.myRow ? parsed.myRow.rank : (existing.rank || null);
-        const myCorrect = parsed.myRow ? parsed.myRow.correct : (existing.correct || 0);
-        const myIncorrect = parsed.myRow ? parsed.myRow.incorrect : (existing.incorrect || 0);
-        const myUnatt = parsed.myRow ? parsed.myRow.unattempted : Math.max(0, 50 - myCorrect - myIncorrect);
+        // Save cohortStats globally AND auto-project BOTH Siddharth & Vinayak's offline ranks
+        const projParts = saveCohortStatsAndProjectAll(testNo, parsed.stats, mode, date);
 
-        sfg.results[testNo] = {
-          mode,
-          date,
-          score: myScore !== null ? myScore : 0,
-          correct: myCorrect,
-          incorrect: myIncorrect,
-          unattempted: myUnatt,
-          rank: myRank,
-          cohort: parsed.stats.cohort,
-          stats: parsed.stats,
-          source: 'pdf',
-          foundMe: !!parsed.myRow
-        };
+        if (parsed.myRow) {
+          sfg.results[testNo] = {
+            ...sfg.results[testNo],
+            mode,
+            date,
+            score: parsed.myRow.score,
+            correct: parsed.myRow.correct,
+            incorrect: parsed.myRow.incorrect,
+            unattempted: parsed.myRow.unattempted,
+            rank: parsed.myRow.rank,
+            cohort: parsed.stats.cohort,
+            stats: parsed.stats,
+            source: 'pdf',
+            foundMe: true,
+            isProjected: false
+          };
+          if (APP_STATE.profiles && APP_STATE.profiles[getActiveUserId()]) {
+            APP_STATE.profiles[getActiveUserId()].sfgResults[String(testNo)] = deepClonePlain(sfg.results[testNo]);
+          }
+        }
 
         const prevPlan = sfg.plan[testNo] || {};
         sfg.plan[testNo] = {
@@ -14747,13 +15031,15 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
           status: prevPlan.status === 'reviewed' ? 'reviewed' : 'ranked'
         };
 
-        await saveUserState();
+        await saveUserState({ immediate: true, reason: 'ranklist_upload' });
         SFG.emit('resultSaved', { testNo });
         renderPanel();
         if (parsed.myRow) {
           showToast(`Test #${testNo} Ranklist parsed (${parsed.stats.cohort.toLocaleString()} candidates) — Found your row: Rank #${parsed.myRow.rank}, Score ${parsed.myRow.score}!`, 'success');
+        } else if (projParts.length) {
+          showToast(`Test #${testNo} Ranklist saved (${parsed.stats.cohort.toLocaleString()} candidates) — Projected Rank: ${projParts.join(' · ')}!`, 'success');
         } else {
-          showToast(`Test #${testNo} Ranklist stats saved (${parsed.stats.cohort.toLocaleString()} candidates). Enter your name/roll tail or add your score manually below.`, 'info');
+          showToast(`Test #${testNo} Ranklist stats saved (${parsed.stats.cohort.toLocaleString()} candidates). Submit the test to see your projected offline rank!`, 'info');
         }
       } catch (err) {
         console.error('[SFG ranklist]', err);
@@ -14817,12 +15103,15 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     function renderPanel() {
       if (!rootEl) return;
       const sfg = SFG.state();
-      const entries = Object.entries(sfg.results || {})
-        .map(([k, v]) => ({ testNo: Number(k), ...v }))
+      const activeUid = getActiveUserId();
+      const allTestNos = listAllSfgTestNosWithData();
+      const entries = allTestNos
+        .map(tNo => getUserProjectedEntry(activeUid, tNo))
+        .filter(Boolean)
         .sort((a, b) => a.testNo - b.testNo);
 
       const latestWithStats = [...entries].reverse().find(e => e.stats);
-      const scoresOnly = entries.filter(e => typeof e.score === 'number').map(e => e.score);
+      const scoresOnly = entries.filter(e => e.hasUserScore && typeof e.score === 'number').map(e => e.score);
       const meanScore = scoresOnly.length ? (scoresOnly.reduce((a, b) => a + b, 0) / scoresOnly.length) : null;
       const sdScore = scoresOnly.length >= 2
         ? Math.sqrt(scoresOnly.reduce((acc, v) => acc + Math.pow(v - meanScore, 2), 0) / scoresOnly.length)
@@ -14956,7 +15245,48 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
             </div>
 
             <div class="card-surface rounded-2xl p-4 space-y-2">
-              <h3 class="text-xs font-extrabold">Saved Test Results</h3>
+              <h3 class="text-xs font-extrabold">Siddharth vs. Vinayak — Projected Offline Ranks</h3>
+              ${allTestNos.length ? `
+                <div class="overflow-x-auto">
+                  <table class="w-full text-xs text-left">
+                    <thead>
+                      <tr class="border-b border-[#ccbba4] dark:border-[#47382b] text-[11px] text-muted">
+                        <th class="py-2 pr-2">Test</th>
+                        <th class="py-2 px-2 text-center text-[#5c3a21] dark:text-[#e6c39c]">Siddharth (Score · Proj. Rank)</th>
+                        <th class="py-2 px-2 text-center text-[#1c4d2e] dark:text-[#86efac]">Vinayak (Score · Proj. Rank)</th>
+                        <th class="py-2 pl-2 text-right">Cohort</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${allTestNos.map(tNo => {
+                        const sE = getUserProjectedEntry('siddharth', tNo);
+                        const vE = getUserProjectedEntry('vinayak', tNo);
+                        const coh = (sE && sE.cohort) || (vE && vE.cohort) || null;
+                        const fmtCell = (en) => {
+                          if (!en || !en.hasUserScore) return `<span class="text-muted">—</span>`;
+                          const rkTxt = en.rank
+                            ? `<span class="font-bold">${en.isProjected ? (en.projectionMethod === 'histogram' ? '~#' : '#') : '#'}${en.rank.toLocaleString()}</span>${en.percentile !== null ? ` <span class="text-[10px] text-muted">(${en.percentile}%)</span>` : ''}`
+                            : `<span class="text-[10px] text-muted">No ranklist</span>`;
+                          return `<span class="font-mono font-bold">${en.score.toFixed(2)}</span> · ${rkTxt}`;
+                        };
+                        return `
+                          <tr class="border-b border-[#ccbba4]/40 dark:border-[#47382b]/40">
+                            <td class="py-2 pr-2 font-bold">T#${tNo}</td>
+                            <td class="py-2 px-2 text-center">${fmtCell(sE)}</td>
+                            <td class="py-2 px-2 text-center">${fmtCell(vE)}</td>
+                            <td class="py-2 pl-2 text-right font-mono text-muted">${coh ? coh.toLocaleString() : '—'}</td>
+                          </tr>
+                        `;
+                      }).join('')}
+                    </tbody>
+                  </table>
+                </div>
+                <p class="text-[10px] text-muted">Projected ranks are mapped against the official ForumIAS ranklist PDF scores. Re-upload older ranklist PDFs once to upgrade <code>~#</code> estimates to exact <code>#</code> score-curve ranks.</p>
+              ` : `<div class="text-xs text-muted py-2">Submit an SFG test and upload the ranklist PDF to see projected offline ranks for both users.</div>`}
+            </div>
+
+            <div class="card-surface rounded-2xl p-4 space-y-2">
+              <h3 class="text-xs font-extrabold">Saved Test Results (${escapeHtml(getActiveUserName())})</h3>
               ${entries.length ? `
                 <div class="overflow-x-auto">
                   <table class="w-full text-xs text-left">
@@ -14965,23 +15295,26 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
                         <th class="py-2 pr-2">Test</th>
                         <th class="py-2 pr-2">Mode</th>
                         <th class="py-2 pr-2">Score</th>
-                        <th class="py-2 pr-2">Rank / Cohort</th>
+                        <th class="py-2 pr-2">Projected / Rank</th>
                         <th class="py-2 pr-2">Percentile</th>
                         <th class="py-2 text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody>
                       ${entries.map(e => {
-                        const pctVal = (e.rank && e.cohort) ? ((1 - (e.rank - 1) / e.cohort) * 100).toFixed(1) + '%' : '—';
+                        const pctVal = e.percentile !== null ? e.percentile.toFixed(1) + '%' : '—';
+                        const rkBadge = e.rank
+                          ? `${e.isProjected ? (e.projectionMethod === 'histogram' ? '~#' : '#') : '#'}${e.rank.toLocaleString()} / ${e.cohort ? e.cohort.toLocaleString() : '—'}${e.isProjected ? ` <span class="px-1 py-0.5 rounded text-[9px] font-bold elevated-surface" title="${e.projectionMethod === 'rank_curve' ? 'Exact score-curve projection from PDF' : 'Estimated from 5-mark bins — re-upload PDF for exact rank'}">${e.projectionMethod === 'rank_curve' ? 'Proj' : 'Est'}</span>` : ''}`
+                          : `— / ${e.cohort ? e.cohort.toLocaleString() : '—'}`;
                         return `
                           <tr class="border-b border-[#ccbba4]/40 dark:border-[#47382b]/40">
                             <td class="py-2 pr-2 font-bold">T#${e.testNo}</td>
                             <td class="py-2 pr-2">${escapeHtml(e.mode || 'Offline')}</td>
-                            <td class="py-2 pr-2 font-mono font-bold">${typeof e.score === 'number' ? e.score.toFixed(2) : '—'}</td>
-                            <td class="py-2 pr-2 font-mono">${e.rank ? '#' + e.rank : '—'} / ${e.cohort ? e.cohort.toLocaleString() : '—'}</td>
+                            <td class="py-2 pr-2 font-mono font-bold">${e.hasUserScore && typeof e.score === 'number' ? e.score.toFixed(2) : '—'}</td>
+                            <td class="py-2 pr-2 font-mono">${rkBadge}</td>
                             <td class="py-2 pr-2 font-mono font-semibold">${pctVal}</td>
                             <td class="py-2 text-right">
-                              <button type="button" data-del-res="${e.testNo}" class="text-[11px] text-[#8c2323] dark:text-[#eb9494] font-semibold hover:underline">Delete</button>
+                              ${e.hasResultRow ? `<button type="button" data-del-res="${e.testNo}" class="text-[11px] text-[#8c2323] dark:text-[#eb9494] font-semibold hover:underline">Delete</button>` : '<span class="text-[10px] text-muted">Auto</span>'}
                             </td>
                           </tr>
                         `;
@@ -15099,10 +15432,12 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       const todayTest = SFG.tests.find(t => t.date === today) || SFG.tests.find(t => t.date > today) || SFG.tests[0];
       const nextTest = todayTest ? (SFG.testByNo(todayTest.testNo + 1) || null) : null;
 
-      const entries = Object.entries(sfg.results || {})
-        .map(([k, v]) => ({ testNo: Number(k), ...v }))
-        .filter(e => typeof e.score === 'number')
-        .sort((a, b) => a.testNo - b.testNo);
+      const allTestNos = typeof listAllSfgTestNosWithData === 'function' ? listAllSfgTestNosWithData() : [];
+      const activeUid = getActiveUserId();
+      const entries = (typeof getUserProjectedEntry === 'function'
+        ? allTestNos.map(n => getUserProjectedEntry(activeUid, n)).filter(e => e && e.hasUserScore && typeof e.score === 'number')
+        : Object.entries(sfg.results || {}).map(([k, v]) => ({ testNo: Number(k), ...v })).filter(e => typeof e.score === 'number')
+      ).sort((a, b) => a.testNo - b.testNo);
       const lastRes = entries.length ? entries[entries.length - 1] : null;
       const est = computeReadiness(sfg);
       const topTopics = SFG.scheduleUI ? SFG.scheduleUI.computeTopicPriorityRows(null).slice(0, 3) : [];
@@ -15152,7 +15487,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
             ${lastRes ? `
               <div>
                 <div class="text-2xl font-extrabold font-mono">${Number(lastRes.score).toFixed(2)} <span class="text-xs text-muted font-normal">/ 100</span></div>
-                <div class="text-xs text-muted mt-0.5">Test #${lastRes.testNo} (${escapeHtml(lastRes.mode)}) · ${lastRes.rank ? `Rank #${lastRes.rank}` : 'No rank'}${lastRes.cohort ? ` / ${lastRes.cohort.toLocaleString()}` : ''}</div>
+                <div class="text-xs text-muted mt-0.5">Test #${lastRes.testNo} (${escapeHtml(lastRes.mode || 'Offline')}) · ${lastRes.rank ? `<strong>${lastRes.isProjected ? (lastRes.projectionMethod === 'histogram' ? 'Projected ~#' : 'Projected #') : 'Rank #'}${lastRes.rank.toLocaleString()}</strong>` : 'No ranklist yet'}${lastRes.cohort ? ` / ${lastRes.cohort.toLocaleString()}` : ''}${lastRes.percentile !== null && lastRes.percentile !== undefined ? ` · ${lastRes.percentile}%ile` : ''}</div>
               </div>
             ` : `<div class="text-xs text-muted py-2">No rank/result logged yet. Upload a ranklist PDF or enter your score in Rank &amp; Cohort.</div>`}
             <div class="pt-1">
@@ -15199,6 +15534,41 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
             </div>
           </div>
         </div>
+
+        <!-- Middle Row: Projected Offline Ranks (Both Users) -->
+        ${allTestNos.length ? `
+          <div class="card-surface rounded-2xl p-4 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-extrabold">📊 Projected Offline Ranks (from Uploaded Ranklist PDFs)</h3>
+                <p class="text-[11px] text-muted">If you had written the test offline, here is the rank your score would achieve.</p>
+              </div>
+              <button type="button" onclick="window.SFG &amp;&amp; SFG.selectModule('rank-list')" class="px-3 py-1 rounded-xl text-[11px] font-bold btn-secondary">Open Rank &amp; Cohort →</button>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+              ${allTestNos.map(n => {
+                const sE = typeof getUserProjectedEntry === 'function' ? getUserProjectedEntry('siddharth', n) : null;
+                const vE = typeof getUserProjectedEntry === 'function' ? getUserProjectedEntry('vinayak', n) : null;
+                const coh = (sE && sE.cohort) || (vE && vE.cohort) || null;
+                const rowFmt = (label, en, colorCls) => {
+                  if (!en || !en.hasUserScore) return `<div class="flex items-center justify-between"><span class="text-muted">${label}</span><span class="text-muted">—</span></div>`;
+                  const rkStr = en.rank ? `<strong>${en.isProjected ? (en.projectionMethod === 'histogram' ? '~#' : '#') : '#'}${en.rank.toLocaleString()}</strong>` : `<span class="text-muted">Upload ranklist</span>`;
+                  return `<div class="flex items-center justify-between gap-2"><span class="font-bold ${colorCls}">${label}</span><span class="font-mono">${en.score.toFixed(2)} → ${rkStr}</span></div>`;
+                };
+                return `
+                  <div class="elevated-surface rounded-xl p-3 space-y-1.5">
+                    <div class="flex items-center justify-between border-b border-[#ccbba4]/50 dark:border-[#47382b]/50 pb-1">
+                      <span class="font-extrabold">Test #${n}</span>
+                      <span class="text-[10px] font-mono text-muted">${coh ? `N=${coh.toLocaleString()}` : 'No ranklist'}</span>
+                    </div>
+                    ${rowFmt('Siddharth', sE, 'text-[#5c3a21] dark:text-[#e6c39c]')}
+                    ${rowFmt('Vinayak', vE, 'text-[#1c4d2e] dark:text-[#86efac]')}
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        ` : ''}
 
         <!-- Middle Row: What-If Simulator + Top 3 Fix First Topics -->
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -15965,9 +16335,33 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
               }
             });
           }
+          if (rs.cohortStats && typeof rs.cohortStats === 'object') {
+            if (!APP_STATE.sfg) APP_STATE.sfg = {};
+            if (!APP_STATE.sfg.modules) APP_STATE.sfg.modules = {};
+            if (!APP_STATE.sfg.modules.cohortStats) APP_STATE.sfg.modules.cohortStats = {};
+            Object.entries(rs.cohortStats).forEach(([tNo, rStats]) => {
+              const lStats = APP_STATE.sfg.modules.cohortStats[tNo];
+              const rHasCurve = Array.isArray(rStats?.rankCurve) && rStats.rankCurve.length > 0;
+              const lHasCurve = Array.isArray(lStats?.rankCurve) && lStats.rankCurve.length > 0;
+              if (!lStats || (rHasCurve && !lHasCurve) || (Number(rStats?.updatedAt) || 0) > (Number(lStats?.updatedAt) || 0)) {
+                APP_STATE.sfg.modules.cohortStats[tNo] = rStats;
+                changed = true;
+              }
+            });
+          }
           const remoteCount = (rs.customSets || []).length;
-          if (localShared.customSets.length > remoteCount) {
-            await cloudUpsert(cfg, sharedKey, { ...rs, ...localShared, customSets: APP_STATE.customSets }, Date.now(), Date.now());
+          const localCohort = (APP_STATE.sfg && APP_STATE.sfg.modules && APP_STATE.sfg.modules.cohortStats) || {};
+          const remoteCohort = (rs.cohortStats && typeof rs.cohortStats === 'object') ? rs.cohortStats : {};
+          const hasNewerCohort = Object.entries(localCohort).some(([tNo, lStats]) => {
+            const rStats = remoteCohort[tNo];
+            if (!rStats) return true;
+            const lHasCurve = Array.isArray(lStats?.rankCurve) && lStats.rankCurve.length > 0;
+            const rHasCurve = Array.isArray(rStats?.rankCurve) && rStats.rankCurve.length > 0;
+            if (lHasCurve && !rHasCurve) return true;
+            return (Number(lStats?.updatedAt) || 0) > (Number(rStats?.updatedAt) || 0);
+          });
+          if (localShared.customSets.length > remoteCount || hasNewerCohort) {
+            await cloudUpsert(cfg, sharedKey, { ...rs, ...localShared, customSets: APP_STATE.customSets, cohortStats: localCohort }, Date.now(), Date.now());
           }
         } else if (localShared.customSets.length > 0) {
           await cloudUpsert(cfg, sharedKey, localShared, Date.now(), Date.now());
