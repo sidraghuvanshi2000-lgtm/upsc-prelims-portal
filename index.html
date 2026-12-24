@@ -4317,7 +4317,16 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     const sfgResults = { ...b.sfgResults };
     Object.entries(inc.sfgResults).forEach(([k, v]) => {
       const cur = sfgResults[k];
-      if (!cur || (v && (v.savedAt || 0) >= (cur.savedAt || 0))) sfgResults[k] = v;
+      if (!cur) { sfgResults[k] = v; return; }
+      const vHasCurve = Array.isArray(v?.stats?.rankCurve) && v.stats.rankCurve.length > 0;
+      const cHasCurve = Array.isArray(cur?.stats?.rankCurve) && cur.stats.rankCurve.length > 0;
+      const vHasCohort = !!(v?.stats?.cohort);
+      const cHasCohort = !!(cur?.stats?.cohort);
+      if ((vHasCurve && !cHasCurve) || (vHasCohort && !cHasCohort)) {
+        sfgResults[k] = { ...cur, ...v };
+      } else if (v && (v.savedAt || 0) >= (cur.savedAt || 0)) {
+        sfgResults[k] = (cHasCurve && !vHasCurve) ? { ...v, stats: cur.stats, cohort: cur.cohort } : v;
+      }
     });
     const sfgMistakes = { ...b.sfgMistakes };
     Object.entries(inc.sfgMistakes).forEach(([k, v]) => {
@@ -14728,10 +14737,12 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       if (!APP_STATE.sfg) APP_STATE.sfg = {};
       if (!APP_STATE.sfg.modules) APP_STATE.sfg.modules = {};
       if (!APP_STATE.sfg.modules.cohortStats) APP_STATE.sfg.modules.cohortStats = {};
-      APP_STATE.sfg.modules.cohortStats[String(testNo)] = stats;
+      const stampedStats = { ...stats, updatedAt: Date.now() };
+      APP_STATE.sfg.modules.cohortStats[String(testNo)] = stampedStats;
 
       // Update BOTH profiles' sfgResults for this test with their projected offline rank
       ensureProfilesInitialized();
+      const nowTs = Date.now();
       const summaryParts = [];
       ['siddharth', 'vinayak'].forEach(uid => {
         const prof = APP_STATE.profiles[uid];
@@ -14740,7 +14751,7 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
         const entry = getUserProjectedEntry(uid, testNo);
         const prev = prof.sfgResults[String(testNo)] || {};
         const keepFoundMe = !!prev.foundMe;
-        const proj = (entry && entry.hasUserScore) ? projectRankFromStats(entry.score, stats) : null;
+        const proj = (entry && entry.hasUserScore) ? projectRankFromStats(entry.score, stampedStats) : null;
         prof.sfgResults[String(testNo)] = {
           ...prev,
           mode: mode || prev.mode || 'Offline',
@@ -14753,11 +14764,14 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
           projectedRank: proj ? proj.rank : null,
           isProjected: !keepFoundMe && !!proj,
           percentile: proj ? proj.percentile : null,
-          cohort: stats.cohort,
-          stats,
+          cohort: stampedStats.cohort,
+          stats: stampedStats,
           source: prev.source === 'manual' ? 'manual' : 'pdf',
-          foundMe: keepFoundMe
+          foundMe: keepFoundMe,
+          savedAt: nowTs
         };
+        prof.rev = (Number(prof.rev) || 0) + 1;
+        prof.savedAt = nowTs;
         if (proj) {
           summaryParts.push(`${uid === 'siddharth' ? 'Sid' : 'Vin'} #${proj.rank}`);
         }
@@ -15032,6 +15046,9 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
         };
 
         await saveUserState({ immediate: true, reason: 'ranklist_upload' });
+        if (window.UPSC_SYNC && typeof window.UPSC_SYNC.syncNow === 'function') {
+          window.UPSC_SYNC.syncNow(true);
+        }
         SFG.emit('resultSaved', { testNo });
         renderPanel();
         if (parsed.myRow) {
@@ -16299,12 +16316,45 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
           }
         }
 
-        // 2. Sync shared uploaded SFG PDFs / customSets & shared plan metadata
+        // 2. Sync shared uploaded SFG PDFs / customSets, plan metadata & shared cohortStats
+        // Harvest cohortStats from sfg.modules.cohortStats AND both profiles' sfgResults so older uploaded ranklists sync to BOTH PCs automatically!
+        function isBetterCohortStats(candidate, current) {
+          if (!candidate || !candidate.cohort) return false;
+          if (!current || !current.cohort) return true;
+          const cHasCurve = Array.isArray(candidate.rankCurve) && candidate.rankCurve.length > 0;
+          const curHasCurve = Array.isArray(current.rankCurve) && current.rankCurve.length > 0;
+          if (cHasCurve && !curHasCurve) return true;
+          if (curHasCurve && !cHasCurve) return false;
+          return (Number(candidate.updatedAt) || 0) > (Number(current.updatedAt) || 0);
+        }
+        if (!APP_STATE.sfg) APP_STATE.sfg = {};
+        if (!APP_STATE.sfg.modules) APP_STATE.sfg.modules = {};
+        if (!APP_STATE.sfg.modules.cohortStats) APP_STATE.sfg.modules.cohortStats = {};
+        const mergedLocalCohort = deepClonePlain(APP_STATE.sfg.modules.cohortStats || {});
+        // Harvest from active sfg.results + both profiles' sfgResults
+        const harvestFromResults = (resMap) => {
+          if (!resMap || typeof resMap !== 'object') return;
+          Object.entries(resMap).forEach(([tNo, row]) => {
+            if (row && row.stats && row.stats.cohort && isBetterCohortStats(row.stats, mergedLocalCohort[tNo])) {
+              mergedLocalCohort[tNo] = deepClonePlain(row.stats);
+            }
+          });
+        };
+        harvestFromResults(APP_STATE.sfg.results);
+        USER_IDS.forEach(uid => harvestFromResults(APP_STATE.profiles[uid] && APP_STATE.profiles[uid].sfgResults));
+        // Store harvested cohort stats back into APP_STATE.sfg.modules.cohortStats
+        Object.entries(mergedLocalCohort).forEach(([tNo, st]) => {
+          if (isBetterCohortStats(st, APP_STATE.sfg.modules.cohortStats[tNo])) {
+            APP_STATE.sfg.modules.cohortStats[tNo] = st;
+            changed = true;
+          }
+        });
+
         const sharedKey = `${rPrefix}_shared_sets`;
         const localShared = {
           customSets: deepClonePlain(APP_STATE.customSets || []),
           planFiles: {},
-          cohortStats: deepClonePlain((APP_STATE.sfg && APP_STATE.sfg.modules && APP_STATE.sfg.modules.cohortStats) || {}),
+          cohortStats: mergedLocalCohort,
           updatedAt: Date.now()
         };
         Object.entries((APP_STATE.sfg && APP_STATE.sfg.plan) || {}).forEach(([tNo, entry]) => {
@@ -16335,35 +16385,28 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
               }
             });
           }
-          if (rs.cohortStats && typeof rs.cohortStats === 'object') {
-            if (!APP_STATE.sfg) APP_STATE.sfg = {};
-            if (!APP_STATE.sfg.modules) APP_STATE.sfg.modules = {};
-            if (!APP_STATE.sfg.modules.cohortStats) APP_STATE.sfg.modules.cohortStats = {};
-            Object.entries(rs.cohortStats).forEach(([tNo, rStats]) => {
-              const lStats = APP_STATE.sfg.modules.cohortStats[tNo];
-              const rHasCurve = Array.isArray(rStats?.rankCurve) && rStats.rankCurve.length > 0;
-              const lHasCurve = Array.isArray(lStats?.rankCurve) && lStats.rankCurve.length > 0;
-              if (!lStats || (rHasCurve && !lHasCurve) || (Number(rStats?.updatedAt) || 0) > (Number(lStats?.updatedAt) || 0)) {
-                APP_STATE.sfg.modules.cohortStats[tNo] = rStats;
-                changed = true;
-              }
-            });
-          }
-          const remoteCount = (rs.customSets || []).length;
-          const localCohort = (APP_STATE.sfg && APP_STATE.sfg.modules && APP_STATE.sfg.modules.cohortStats) || {};
+          const finalCohort = { ...mergedLocalCohort };
           const remoteCohort = (rs.cohortStats && typeof rs.cohortStats === 'object') ? rs.cohortStats : {};
-          const hasNewerCohort = Object.entries(localCohort).some(([tNo, lStats]) => {
-            const rStats = remoteCohort[tNo];
-            if (!rStats) return true;
-            const lHasCurve = Array.isArray(lStats?.rankCurve) && lStats.rankCurve.length > 0;
-            const rHasCurve = Array.isArray(rStats?.rankCurve) && rStats.rankCurve.length > 0;
-            if (lHasCurve && !rHasCurve) return true;
-            return (Number(lStats?.updatedAt) || 0) > (Number(rStats?.updatedAt) || 0);
+          Object.entries(remoteCohort).forEach(([tNo, rStats]) => {
+            if (isBetterCohortStats(rStats, finalCohort[tNo])) {
+              finalCohort[tNo] = rStats;
+              APP_STATE.sfg.modules.cohortStats[tNo] = rStats;
+              changed = true;
+            }
           });
+          // Ensure local modules.cohortStats has every merged entry
+          Object.entries(finalCohort).forEach(([tNo, fStats]) => {
+            if (isBetterCohortStats(fStats, APP_STATE.sfg.modules.cohortStats[tNo])) {
+              APP_STATE.sfg.modules.cohortStats[tNo] = fStats;
+              changed = true;
+            }
+          });
+          const remoteCount = (rs.customSets || []).length;
+          const hasNewerCohort = Object.entries(finalCohort).some(([tNo, fStats]) => isBetterCohortStats(fStats, remoteCohort[tNo]));
           if (localShared.customSets.length > remoteCount || hasNewerCohort) {
-            await cloudUpsert(cfg, sharedKey, { ...rs, ...localShared, customSets: APP_STATE.customSets, cohortStats: localCohort }, Date.now(), Date.now());
+            await cloudUpsert(cfg, sharedKey, { ...rs, ...localShared, customSets: APP_STATE.customSets, cohortStats: finalCohort }, Date.now(), Date.now());
           }
-        } else if (localShared.customSets.length > 0) {
+        } else if (localShared.customSets.length > 0 || Object.keys(mergedLocalCohort).length > 0) {
           await cloudUpsert(cfg, sharedKey, localShared, Date.now(), Date.now());
         }
 
