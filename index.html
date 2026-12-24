@@ -3305,7 +3305,10 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
               <option value="error_drill">Error Bank Drill</option>
             </select>
           </div>
-          <span id="hist-count-label" class="text-xs font-mono text-muted">0 saved reports</span>
+          <div class="flex items-center gap-2">
+            <span id="hist-count-label" class="text-xs font-mono text-muted">0 saved reports</span>
+            <button type="button" onclick="confirmClearAllReports()" class="px-2.5 py-1.5 rounded-xl text-xs font-bold btn-secondary text-[#8c2323] dark:text-[#eb9494]" title="Clear all saved test reports from Analysis on both PCs">🗑 Clear All</button>
+          </div>
         </div>
         <div id="test-history-list" class="space-y-3"></div>
       </div>
@@ -4028,6 +4031,9 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
   const USER_IDS = ['siddharth', 'vinayak'];
   const USER_LABELS = { siddharth: 'Siddharth', vinayak: 'Vinayak' };
   const ACTIVE_USER_KEY = 'UPSC_ACTIVE_USER_V1';
+  // One-time clean reset requested on 2026-12-24 14:12 IST: clears duplicate/old reports before this timestamp.
+  // Any new test submitted from now on (createdAt >= ANALYSIS_RESET_EPOCH_MS) is saved normally.
+  const ANALYSIS_RESET_EPOCH_MS = 1798101771049;
 
   function emptyProfile(userId) {
     return {
@@ -4035,6 +4041,8 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       name: USER_LABELS[userId] || 'Siddharth',
       rev: 0,
       savedAt: 0,
+      reportsClearedAt: ANALYSIS_RESET_EPOCH_MS,
+      deletedReportIds: [],
       attempts: {},
       tags: {},
       srs: {},
@@ -4049,20 +4057,36 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     };
   }
 
+  function filterActiveReports(list, clearedAt, deletedIds) {
+    const cutoff = Math.max(ANALYSIS_RESET_EPOCH_MS, Number(clearedAt) || 0);
+    const delSet = new Set(Array.isArray(deletedIds) ? deletedIds : []);
+    return (Array.isArray(list) ? list : []).filter(r => r && r.id && !delSet.has(r.id) && (Number(r.createdAt) || 0) >= cutoff);
+  }
+
+  function filterActiveMistakes(list, clearedAt, deletedReportIds) {
+    const cutoff = Math.max(ANALYSIS_RESET_EPOCH_MS, Number(clearedAt) || 0);
+    const delSet = new Set(Array.isArray(deletedReportIds) ? deletedReportIds : []);
+    return (Array.isArray(list) ? list : []).filter(m => m && m.id && (!m.reportId || !delSet.has(m.reportId)) && (Number(m.recordedAt) || 0) >= cutoff);
+  }
+
   function normalizeProfile(raw, userId) {
     const d = emptyProfile(userId);
     if (!raw || typeof raw !== 'object') return d;
+    const reportsClearedAt = Math.max(ANALYSIS_RESET_EPOCH_MS, Number(raw.reportsClearedAt) || 0);
+    const deletedReportIds = Array.isArray(raw.deletedReportIds) ? Array.from(new Set(raw.deletedReportIds)).slice(-500) : [];
     return {
       id: userId || raw.id || 'siddharth',
       name: USER_LABELS[userId] || raw.name || d.name,
       rev: Number(raw.rev) || 0,
       savedAt: Number(raw.savedAt) || 0,
+      reportsClearedAt,
+      deletedReportIds,
       attempts: raw.attempts && typeof raw.attempts === 'object' ? { ...raw.attempts } : {},
       tags: raw.tags && typeof raw.tags === 'object' ? { ...raw.tags } : {},
       srs: raw.srs && typeof raw.srs === 'object' ? { ...raw.srs } : {},
       notes: raw.notes && typeof raw.notes === 'object' ? { ...raw.notes } : {},
-      testReports: Array.isArray(raw.testReports) ? [...raw.testReports] : [],
-      mistakeOccurrences: Array.isArray(raw.mistakeOccurrences) ? [...raw.mistakeOccurrences] : [],
+      testReports: filterActiveReports(raw.testReports, reportsClearedAt, deletedReportIds),
+      mistakeOccurrences: filterActiveMistakes(raw.mistakeOccurrences, reportsClearedAt, deletedReportIds),
       sfgResults: raw.sfgResults && typeof raw.sfgResults === 'object' ? { ...raw.sfgResults } : {},
       sfgMistakes: raw.sfgMistakes && typeof raw.sfgMistakes === 'object' ? { ...raw.sfgMistakes } : {},
       sfgSession: raw.sfgSession && typeof raw.sfgSession === 'object' ? { ...raw.sfgSession } : null,
@@ -4292,9 +4316,14 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     const notes = incNewer ? { ...b.notes, ...inc.notes } : { ...inc.notes, ...b.notes };
 
     // Test Reports: merge by id, newest updatedAt/createdAt wins
-    const repMap = new Map(b.testReports.map(r => [r.id, r]));
-    inc.testReports.forEach(r => {
-      if (!r || !r.id) return;
+    // Test Reports & Mistake Occurrences: respect deletion tombstones + clear epoch
+    const reportsClearedAt = Math.max(ANALYSIS_RESET_EPOCH_MS, Number(b.reportsClearedAt) || 0, Number(inc.reportsClearedAt) || 0);
+    const deletedReportIds = Array.from(new Set([...(b.deletedReportIds || []), ...(inc.deletedReportIds || [])])).slice(-500);
+    const delSet = new Set(deletedReportIds);
+
+    const repMap = new Map(filterActiveReports(b.testReports, reportsClearedAt, deletedReportIds).map(r => [r.id, r]));
+    filterActiveReports(inc.testReports, reportsClearedAt, deletedReportIds).forEach(r => {
+      if (!r || !r.id || delSet.has(r.id)) return;
       const cur = repMap.get(r.id);
       if (!cur || (r.updatedAt || r.createdAt || 0) >= (cur.updatedAt || cur.createdAt || 0)) {
         repMap.set(r.id, r);
@@ -4302,9 +4331,9 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     });
     const testReports = Array.from(repMap.values()).sort((a, bb) => (bb.createdAt || 0) - (a.createdAt || 0));
 
-    // Mistake Occurrences: merge by id
-    const misMap = new Map(b.mistakeOccurrences.map(m => [m.id, m]));
-    inc.mistakeOccurrences.forEach(m => {
+    // Mistake Occurrences: merge by id, respecting tombstones
+    const misMap = new Map(filterActiveMistakes(b.mistakeOccurrences, reportsClearedAt, deletedReportIds).map(m => [m.id, m]));
+    filterActiveMistakes(inc.mistakeOccurrences, reportsClearedAt, deletedReportIds).forEach(m => {
       if (!m || !m.id) return;
       const cur = misMap.get(m.id);
       if (!cur || (m.recordedAt || 0) >= (cur.recordedAt || 0)) {
@@ -4344,6 +4373,8 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
       name: USER_LABELS[userId],
       rev: Math.max(b.rev, inc.rev),
       savedAt: Math.max(b.savedAt, inc.savedAt),
+      reportsClearedAt,
+      deletedReportIds,
       attempts,
       tags,
       srs,
@@ -4680,6 +4711,21 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
 
   async function saveTestReport(report) {
     if (!report.userId) report.userId = getActiveUserId();
+    // Deduplicate: only keep 1 report per SFG test number for this user (replace older duplicates)
+    if (report.sfgTestNo) {
+      const stale = APP_STATE.testReports.filter(r => r && r.id !== report.id && Number(r.sfgTestNo) === Number(report.sfgTestNo));
+      if (stale.length) {
+        ensureProfilesInitialized();
+        const uid = getActiveUserId();
+        const delIds = new Set(APP_STATE.profiles[uid].deletedReportIds || []);
+        for (const oldR of stale) {
+          delIds.add(oldR.id);
+          try { await idbStoreDelete(DB_REPORTS_STORE, oldR.id); } catch (e) {}
+        }
+        APP_STATE.profiles[uid].deletedReportIds = Array.from(delIds).slice(-500);
+        APP_STATE.testReports = APP_STATE.testReports.filter(r => r && (r.id === report.id || Number(r.sfgTestNo) !== Number(report.sfgTestNo)));
+      }
+    }
     const idx = APP_STATE.testReports.findIndex(r => r.id === report.id);
     if (idx !== -1) APP_STATE.testReports[idx] = report;
     else APP_STATE.testReports.unshift(report);
@@ -9720,19 +9766,66 @@ Ans: (b)" class="w-full p-2.5 rounded-xl text-xs font-mono elevated-surface"></t
     const r = APP_STATE.testReports.find(x => x.id === reportId);
     openConfirmModal(
       'Delete Saved Test Report?',
-      `Delete "${r ? r.name : 'this report'}" and its associated test mistake records? Question-level notes, bookmarks, and spaced recall schedules will remain intact.`,
+      `Delete "${r ? r.name : 'this report'}" and its associated test mistake records permanently on both PCs?`,
       async () => {
+        ensureProfilesInitialized();
+        const uid = getActiveUserId();
+        const prof = APP_STATE.profiles[uid];
+        const delIds = new Set(prof.deletedReportIds || []);
+        delIds.add(reportId);
+        prof.deletedReportIds = Array.from(delIds).slice(-500);
+
         APP_STATE.testReports = APP_STATE.testReports.filter(x => x.id !== reportId);
+        prof.testReports = deepClonePlain(APP_STATE.testReports);
         await idbStoreDelete(DB_REPORTS_STORE, reportId);
+
         const toDel = APP_STATE.mistakeOccurrences.filter(m => m.reportId === reportId);
         APP_STATE.mistakeOccurrences = APP_STATE.mistakeOccurrences.filter(m => m.reportId !== reportId);
+        prof.mistakeOccurrences = deepClonePlain(APP_STATE.mistakeOccurrences);
         for (const m of toDel) await idbStoreDelete(DB_MISTAKES_STORE, m.id);
+
         if (APP_STATE.activeReportId === reportId) {
           APP_STATE.activeReportId = null;
           setHistorySubtab('reports');
         }
+        prof.rev = (Number(prof.rev) || 0) + 1;
+        prof.savedAt = Date.now();
+        await saveUserState({ immediate: true, reason: 'report_delete' });
+        if (window.UPSC_SYNC && typeof window.UPSC_SYNC.syncNow === 'function') {
+          window.UPSC_SYNC.syncNow(true);
+        }
         refreshAllViews();
-        showToast('Test report deleted.', 'info');
+        showToast('Test report permanently deleted.', 'info');
+      }
+    );
+  }
+
+  function confirmClearAllReports() {
+    openConfirmModal(
+      'Clear All Saved Test Reports?',
+      `Permanently clear all saved reports in the Analysis section for ${getActiveUserName()}? New tests you submit after this will be saved cleanly.`,
+      async () => {
+        ensureProfilesInitialized();
+        const uid = getActiveUserId();
+        const prof = APP_STATE.profiles[uid];
+        const nowTs = Date.now();
+        prof.reportsClearedAt = nowTs;
+        prof.testReports = [];
+        prof.mistakeOccurrences = [];
+        APP_STATE.testReports = [];
+        APP_STATE.mistakeOccurrences = [];
+        APP_STATE.activeReportId = null;
+        try { await idbStoreClear(DB_REPORTS_STORE); } catch (e) {}
+        try { await idbStoreClear(DB_MISTAKES_STORE); } catch (e) {}
+        prof.rev = (Number(prof.rev) || 0) + 1;
+        prof.savedAt = nowTs;
+        await saveUserState({ immediate: true, reason: 'reports_clear_all' });
+        if (window.UPSC_SYNC && typeof window.UPSC_SYNC.syncNow === 'function') {
+          window.UPSC_SYNC.syncNow(true);
+        }
+        setHistorySubtab('reports');
+        refreshAllViews();
+        showToast('Analysis section cleared.', 'success');
       }
     );
   }
